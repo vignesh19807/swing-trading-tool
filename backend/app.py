@@ -918,6 +918,8 @@ def get_data_health():
     total_indicators = 0
     total_financials = 0
     companies_with_financials = 0
+    verified_financials = 0
+    operational_financials = 0
 
     try:
         with _get_db() as conn:
