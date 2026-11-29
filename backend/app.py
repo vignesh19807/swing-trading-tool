@@ -397,12 +397,18 @@ def get_stocks(
     limit: int = Query(50, ge=1, le=200),
     search: Optional[str] = Query(None),
     sector: Optional[str] = Query(None),
+    authoritative_only: bool = Query(True, description="Filter to authoritative 100-stock universe only"),
 ):
     """Returns universe of stocks with classification, latest prices, and precomputed technical indicators."""
     from backend.engines.cache_service import get_cached_universe_scores
 
     class_df = get_all_classifications()
     classifications = class_df.to_dict(orient="records") if class_df is not None and not class_df.empty else []
+
+    if authoritative_only:
+        from backend.data_pipeline.stock_universe import STOCK_UNIVERSE
+        auth_symbols = {s["symbol"] for s in STOCK_UNIVERSE}
+        classifications = [c for c in classifications if c.get("symbol") in auth_symbols]
     
     # Filter
     if search:
@@ -922,10 +928,15 @@ def get_data_health():
             total_prices = cursor.fetchone()[0]
             cursor.execute("SELECT COUNT(*) FROM technical_indicators")
             total_indicators = cursor.fetchone()[0]
-            cursor.execute("SELECT COUNT(*), COUNT(DISTINCT company_id) FROM quarterly_results")
+            cursor.execute("SELECT COUNT(*), COUNT(DISTINCT company_id) FROM quarterly_financial_vintages")
             fin_row = cursor.fetchone()
             total_financials = fin_row[0] if fin_row else 0
             companies_with_financials = fin_row[1] if fin_row else 0
+
+            cursor.execute("SELECT COUNT(*) FROM quarterly_financial_vintages WHERE research_eligibility = 'VERIFIED_ELIGIBLE'")
+            verif_row = cursor.fetchone()
+            verified_financials = verif_row[0] if verif_row else 0
+            operational_financials = total_financials - verified_financials
     except Exception:
         pass
 
@@ -949,6 +960,8 @@ def get_data_health():
         "total_price_records": total_prices,
         "total_indicator_records": total_indicators,
         "total_financial_records": total_financials,
+        "verified_financial_records": verified_financials,
+        "operational_financial_records": operational_financials,
         "last_health_check": datetime.utcnow().isoformat(),
         "last_updated": f"{latest_trade_date}T15:30:00+05:30" if latest_trade_date else None,
         "warnings": [] if is_healthy else ["Market or indicator data synchronization warning"]

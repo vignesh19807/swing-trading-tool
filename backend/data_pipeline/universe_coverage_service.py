@@ -95,7 +95,8 @@ def get_stock_coverage(symbol: str, db_path: Optional[Path] = None) -> Optional[
         is_stale = False
         if latest_price_date:
             try:
-                latest_dt = datetime.datetime.fromisoformat(latest_price_date).date()
+                latest_str = str(latest_price_date)[:10]
+                latest_dt = datetime.datetime.strptime(latest_str, "%Y-%m-%d").date()
                 today = datetime.datetime.now(datetime.timezone.utc).date()
                 if (today - latest_dt).days > STALE_DAYS_THRESHOLD:
                     is_stale = True
@@ -181,6 +182,18 @@ def get_stock_coverage(symbol: str, db_path: Optional[Path] = None) -> Optional[
                 quarter_count = v_row["q_count"]
                 latest_quarter = v_row["latest_q"]
 
+            # Query operational records (both verified and authentic unverified)
+            cur.execute(
+                f"SELECT COUNT(*) as q_count, MAX({q_col}) as latest_q FROM quarterly_financial_vintages WHERE {id_col} = ? AND research_eligibility IN ('VERIFIED_ELIGIBLE', 'UNVERIFIED_OPERATIONAL_ONLY')",
+                (id_val,),
+            )
+            op_row = cur.fetchone()
+            operational_quarter_count = op_row["q_count"] if op_row else 0
+            latest_operational_quarter = op_row["latest_q"] if op_row else None
+        else:
+            operational_quarter_count = 0
+            latest_operational_quarter = None
+
         if quarter_count == 0 and not is_quarantined:
             qr_cols = _get_table_columns(cur, "quarterly_results")
             if qr_cols:
@@ -241,6 +254,9 @@ def get_stock_coverage(symbol: str, db_path: Optional[Path] = None) -> Optional[
                 "quarter_count": quarter_count,
                 "required_quarters": MINIMUM_FINANCIAL_QUARTERS,
                 "latest_quarter": latest_quarter,
+                "operational_quarter_count": operational_quarter_count,
+                "latest_operational_quarter": latest_operational_quarter,
+                "operational_status": "OPERATIONAL_ELIGIBLE" if operational_quarter_count >= MINIMUM_FINANCIAL_QUARTERS else ("COLD_START_INCOMPLETE" if operational_quarter_count > 0 else "NO_RECORDS"),
             },
             "readiness": {
                 "technical_ready": technical_ready,
@@ -257,37 +273,129 @@ def get_stock_coverage(symbol: str, db_path: Optional[Path] = None) -> Optional[
 def get_universe_coverage_summary(db_path: Optional[Path] = None) -> Dict[str, Any]:
     """
     Returns aggregate coverage statistics across the active stock universe.
+    Optimized to use batch SQL aggregation instead of sequential per-stock queries.
     """
-    active_stocks = get_active_universe(db_path)
-    total_active = len(active_stocks)
+    conn = _get_connection(db_path)
+    try:
+        cur = conn.cursor()
+        active_stocks = get_active_universe(db_path)
+        total_active = len(active_stocks)
 
-    market_status_counts = {"MARKET_DATA_READY": 0, "COLLECTING": 0, "STALE": 0, "NO_DATA": 0}
-    financial_status_counts = {
-        "ELIGIBLE": 0,
-        "COLD_START_INCOMPLETE": 0,
-        "UNVERIFIED_PENDING": 0,
-        "QUARANTINED": 0,
-    }
-    composite_counts = {"FULLY_COVERED": 0, "TECHNICAL_ONLY": 0, "ONBOARDING": 0}
+        if total_active == 0:
+            return {
+                "total_active_stocks": 0,
+                "market_data_breakdown": {"MARKET_DATA_READY": 0, "COLLECTING": 0, "STALE": 0, "NO_DATA": 0},
+                "financial_data_breakdown": {"ELIGIBLE": 0, "COLD_START_INCOMPLETE": 0, "UNVERIFIED_PENDING": 0, "QUARANTINED": 0},
+                "composite_readiness_breakdown": {"FULLY_COVERED": 0, "TECHNICAL_ONLY": 0, "ONBOARDING": 0},
+                "signal_eligible_count": 0,
+            }
 
-    for s in active_stocks:
-        cov = get_stock_coverage(s["symbol"], db_path)
-        if not cov:
-            continue
-        m_status = cov["market_data"]["status"]
-        market_status_counts[m_status] = market_status_counts.get(m_status, 0) + 1
+        # 1. Batch market data
+        cur.execute("SELECT company_id, COUNT(*) as bar_count, MAX(date) as latest_date FROM daily_prices GROUP BY company_id;")
+        mkt_map = {r["company_id"]: (r["bar_count"], r["latest_date"]) for r in cur.fetchall()}
 
-        f_status = cov["financial_data"]["status"]
-        financial_status_counts[f_status] = financial_status_counts.get(f_status, 0) + 1
+        # 2. Batch technical indicators
+        cur.execute("SELECT company_id, COUNT(*) as ind_count FROM technical_indicators GROUP BY company_id;")
+        tech_map = {r["company_id"]: r["ind_count"] for r in cur.fetchall()}
 
-        c_status = cov["readiness"]["composite_status"]
-        composite_counts[c_status] = composite_counts.get(c_status, 0) + 1
+        # 3. Check vintages table columns
+        v_cols = _get_table_columns(cur, "quarterly_financial_vintages")
+        fin_map = {}
+        quarantine_set = set()
 
-    return {
-        "total_active_stocks": total_active,
-        "market_data_breakdown": market_status_counts,
-        "financial_data_breakdown": financial_status_counts,
-        "composite_readiness_breakdown": composite_counts,
-        "signal_eligible_count": composite_counts["FULLY_COVERED"] + composite_counts["TECHNICAL_ONLY"],
-    }
+        if v_cols:
+            id_col = "company_id" if "company_id" in v_cols else "symbol"
+            # Quarantine check
+            if "research_eligibility" in v_cols:
+                cur.execute(f"SELECT {id_col} FROM quarterly_financial_vintages WHERE research_eligibility = 'QUARANTINED' GROUP BY {id_col};")
+                for r in cur.fetchall():
+                    quarantine_set.add(r[id_col])
+
+            # Verified eligible count with non-null publication date
+            pub_cond = "published_at IS NOT NULL" if "published_at" in v_cols else ("publication_date IS NOT NULL" if "publication_date" in v_cols else "1=1")
+            if cur.engine != DatabaseEngine.POSTGRESQL and "published_at" in v_cols:
+                pub_cond = "published_at IS NOT NULL AND published_at != ''"
+            elif cur.engine != DatabaseEngine.POSTGRESQL and "publication_date" in v_cols:
+                pub_cond = "publication_date IS NOT NULL AND publication_date != ''"
+
+            cur.execute(f"""
+                SELECT {id_col}, COUNT(*) as q_count 
+                FROM quarterly_financial_vintages 
+                WHERE research_eligibility = 'VERIFIED_ELIGIBLE' AND {pub_cond}
+                GROUP BY {id_col};
+            """)
+            for r in cur.fetchall():
+                fin_map[r[id_col]] = r["q_count"]
+
+        # Aggregate across active stocks
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        market_status_counts = {"MARKET_DATA_READY": 0, "COLLECTING": 0, "STALE": 0, "NO_DATA": 0}
+        financial_status_counts = {
+            "ELIGIBLE": 0,
+            "COLD_START_INCOMPLETE": 0,
+            "UNVERIFIED_PENDING": 0,
+            "QUARANTINED": 0,
+        }
+        composite_counts = {"FULLY_COVERED": 0, "TECHNICAL_ONLY": 0, "ONBOARDING": 0}
+
+        for s in active_stocks:
+            cid = s["id"]
+            sym = s["symbol"]
+            id_key = cid if (not v_cols or "company_id" in v_cols) else sym
+
+            # Market data status
+            m_info = mkt_map.get(cid, (0, None))
+            bar_count, latest_date = m_info
+            is_stale = False
+            if latest_date:
+                try:
+                    dt = datetime.datetime.strptime(str(latest_date)[:10], "%Y-%m-%d").date()
+                    if (today - dt).days > STALE_DAYS_THRESHOLD:
+                        is_stale = True
+                except Exception:
+                    pass
+            if bar_count >= MINIMUM_MARKET_BARS:
+                m_status = "STALE" if is_stale else "MARKET_DATA_READY"
+            elif bar_count > 0:
+                m_status = "COLLECTING"
+            else:
+                m_status = "NO_DATA"
+            market_status_counts[m_status] += 1
+
+            # Technical indicators
+            t_count = tech_map.get(cid, 0)
+
+            # Financial data status
+            is_q = id_key in quarantine_set
+            q_count = fin_map.get(id_key, 0)
+            if is_q:
+                f_status = "QUARANTINED"
+            elif q_count >= MINIMUM_FINANCIAL_QUARTERS:
+                f_status = "ELIGIBLE"
+            elif q_count > 0:
+                f_status = "COLD_START_INCOMPLETE"
+            else:
+                f_status = "UNVERIFIED_PENDING"
+            financial_status_counts[f_status] += 1
+
+            # Composite readiness
+            tech_ready = bar_count >= MINIMUM_MARKET_BARS and t_count > 0
+            fin_ready = f_status == "ELIGIBLE"
+            if tech_ready and fin_ready:
+                c_status = "FULLY_COVERED"
+            elif tech_ready:
+                c_status = "TECHNICAL_ONLY"
+            else:
+                c_status = "ONBOARDING"
+            composite_counts[c_status] += 1
+
+        return {
+            "total_active_stocks": total_active,
+            "market_data_breakdown": market_status_counts,
+            "financial_data_breakdown": financial_status_counts,
+            "composite_readiness_breakdown": composite_counts,
+            "signal_eligible_count": composite_counts["FULLY_COVERED"] + composite_counts["TECHNICAL_ONLY"],
+        }
+    finally:
+        conn.close()
 

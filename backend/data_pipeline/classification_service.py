@@ -40,6 +40,13 @@ CLASSIFICATION_COLUMNS = [
     "industry",
 ]
 
+_CLASSIFICATION_CACHE: Dict[str, Optional[Dict[str, Any]]] = {}
+
+
+def clear_classification_cache():
+    """Clear in-memory classification cache."""
+    _CLASSIFICATION_CACHE.clear()
+
 
 def get_company_classification(symbol):
     """
@@ -57,8 +64,17 @@ def get_company_classification(symbol):
 
     Returns None when the symbol does not exist.
     """
+    if not isinstance(symbol, str):
+        return None
 
     symbol = symbol.upper().strip()
+    if not symbol:
+        return None
+
+    cache_key = (symbol, str(DATABASE_PATH))
+    if cache_key in _CLASSIFICATION_CACHE:
+        cached = _CLASSIFICATION_CACHE[cache_key]
+        return dict(cached) if cached is not None else None
 
     query = """
         SELECT
@@ -83,14 +99,21 @@ def get_company_classification(symbol):
         row = cur.fetchone()
 
     if row is None:
+        if len(_CLASSIFICATION_CACHE) > 512:
+            _CLASSIFICATION_CACHE.clear()
+        _CLASSIFICATION_CACHE[cache_key] = None
         return None
 
-    return {
+    res = {
         "symbol": row["symbol"] if "symbol" in row else row[0],
         "company_name": row["company_name"] if "company_name" in row else row[1],
         "sector": row["sector"] if "sector" in row else row[2],
         "industry": row["industry"] if "industry" in row else row[3],
     }
+    if len(_CLASSIFICATION_CACHE) > 512:
+        _CLASSIFICATION_CACHE.clear()
+    _CLASSIFICATION_CACHE[cache_key] = dict(res)
+    return res
 
 
 # ============================================================

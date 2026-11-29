@@ -46,6 +46,16 @@ def get_connection() -> ConnectionWrapper:
 # GET STOCK DATA
 # ============================================================
 
+_STOCK_DATA_CACHE: dict = {}
+_LATEST_PRICE_CACHE: dict = {}
+
+
+def clear_data_service_caches():
+    """Clear in-memory stock data and latest price caches."""
+    _STOCK_DATA_CACHE.clear()
+    _LATEST_PRICE_CACHE.clear()
+
+
 def get_stock_data(
     symbol,
     start_date=None,
@@ -78,6 +88,9 @@ def get_stock_data(
         close
         volume
     """
+    cache_key = (str(symbol).upper().strip(), str(start_date) if start_date else None, str(end_date) if end_date else None, str(DATABASE_PATH))
+    if cache_key in _STOCK_DATA_CACHE:
+        return _STOCK_DATA_CACHE[cache_key].copy()
 
     symbol = symbol.upper().strip()
 
@@ -119,6 +132,9 @@ def get_stock_data(
 
     data = pd.DataFrame([dict(r) for r in rows])
     data["date"] = pd.to_datetime(data["date"])
+    if len(_STOCK_DATA_CACHE) > 512:
+        _STOCK_DATA_CACHE.clear()
+    _STOCK_DATA_CACHE[cache_key] = data.copy()
     return data
 
 
@@ -137,6 +153,9 @@ def get_stock_data_with_adjusted_close(
     This function is useful when an analysis requires
     adjusted closing prices.
     """
+    cache_key = (str(symbol).upper().strip(), str(start_date) if start_date else None, str(end_date) if end_date else None, "adj", str(DATABASE_PATH))
+    if cache_key in _STOCK_DATA_CACHE:
+        return _STOCK_DATA_CACHE[cache_key].copy()
 
     symbol = symbol.upper().strip()
 
@@ -179,6 +198,9 @@ def get_stock_data_with_adjusted_close(
 
     data = pd.DataFrame([dict(r) for r in rows])
     data["date"] = pd.to_datetime(data["date"])
+    if len(_STOCK_DATA_CACHE) > 512:
+        _STOCK_DATA_CACHE.clear()
+    _STOCK_DATA_CACHE[cache_key] = data.copy()
     return data
 
 
@@ -193,6 +215,10 @@ def get_latest_price(symbol, evaluation_date=None):
     """
 
     symbol = symbol.upper().strip()
+    cache_key = (symbol, str(evaluation_date).strip() if evaluation_date else None, str(DATABASE_PATH))
+    if cache_key in _LATEST_PRICE_CACHE:
+        cached = _LATEST_PRICE_CACHE[cache_key]
+        return dict(cached) if cached is not None else None
 
     query = """
         SELECT
@@ -224,10 +250,16 @@ def get_latest_price(symbol, evaluation_date=None):
         row = cur.fetchone()
 
     if not row:
+        if len(_LATEST_PRICE_CACHE) > 512:
+            _LATEST_PRICE_CACHE.clear()
+        _LATEST_PRICE_CACHE[cache_key] = None
         return None
 
     res = dict(row)
     res["date"] = pd.to_datetime(res["date"])
+    if len(_LATEST_PRICE_CACHE) > 512:
+        _LATEST_PRICE_CACHE.clear()
+    _LATEST_PRICE_CACHE[cache_key] = dict(res)
     return res
 
 
