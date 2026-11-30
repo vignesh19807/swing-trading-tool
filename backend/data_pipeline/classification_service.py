@@ -16,23 +16,17 @@ This service does NOT:
     - modify database records
 """
 
-import sqlite3
 from pathlib import Path
+from typing import Optional, Dict, Any, List
 
 import pandas as pd
 
-
 # ============================================================
-# PROJECT PATHS
+# PROJECT PATHS & DATABASE ACCESS LAYER
 # ============================================================
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-DATABASE_PATH = (
-    PROJECT_ROOT
-    / "database"
-    / "swing_trading.db"
-)
+from backend.config import DATABASE_PATH, PROJECT_ROOT
+from backend.database.connection import get_db_connection, DatabaseEngine
 
 
 # ============================================================
@@ -45,6 +39,13 @@ CLASSIFICATION_COLUMNS = [
     "sector",
     "industry",
 ]
+
+_CLASSIFICATION_CACHE: Dict[str, Optional[Dict[str, Any]]] = {}
+
+
+def clear_classification_cache():
+    """Clear in-memory classification cache."""
+    _CLASSIFICATION_CACHE.clear()
 
 
 def get_company_classification(symbol):
@@ -63,12 +64,17 @@ def get_company_classification(symbol):
 
     Returns None when the symbol does not exist.
     """
+    if not isinstance(symbol, str):
+        return None
 
     symbol = symbol.upper().strip()
+    if not symbol:
+        return None
 
-    connection = sqlite3.connect(
-        DATABASE_PATH
-    )
+    cache_key = (symbol, str(DATABASE_PATH))
+    if cache_key in _CLASSIFICATION_CACHE:
+        cached = _CLASSIFICATION_CACHE[cache_key]
+        return dict(cached) if cached is not None else None
 
     query = """
         SELECT
@@ -87,27 +93,27 @@ def get_company_classification(symbol):
         WHERE c.symbol = ?
     """
 
-    try:
-
-        row = connection.execute(
-            query,
-            (symbol,)
-        ).fetchone()
-
-    finally:
-
-        connection.close()
+    with get_db_connection(DATABASE_PATH) as connection:
+        cur = connection.cursor()
+        cur.execute(query, (symbol,))
+        row = cur.fetchone()
 
     if row is None:
-
+        if len(_CLASSIFICATION_CACHE) > 512:
+            _CLASSIFICATION_CACHE.clear()
+        _CLASSIFICATION_CACHE[cache_key] = None
         return None
 
-    return {
-        "symbol": row[0],
-        "company_name": row[1],
-        "sector": row[2],
-        "industry": row[3],
+    res = {
+        "symbol": row["symbol"] if "symbol" in row else row[0],
+        "company_name": row["company_name"] if "company_name" in row else row[1],
+        "sector": row["sector"] if "sector" in row else row[2],
+        "industry": row["industry"] if "industry" in row else row[3],
     }
+    if len(_CLASSIFICATION_CACHE) > 512:
+        _CLASSIFICATION_CACHE.clear()
+    _CLASSIFICATION_CACHE[cache_key] = dict(res)
+    return res
 
 
 # ============================================================
@@ -131,10 +137,6 @@ def get_sector_stocks(sector):
 
     sector = sector.strip()
 
-    connection = sqlite3.connect(
-        DATABASE_PATH
-    )
-
     query = """
         SELECT
             c.symbol
@@ -148,19 +150,13 @@ def get_sector_stocks(sector):
         ORDER BY c.symbol
     """
 
-    try:
-
-        rows = connection.execute(
-            query,
-            (sector,)
-        ).fetchall()
-
-    finally:
-
-        connection.close()
+    with get_db_connection(DATABASE_PATH) as connection:
+        cur = connection.cursor()
+        cur.execute(query, (sector,))
+        rows = cur.fetchall()
 
     return [
-        row[0]
+        row["symbol"] if "symbol" in row else row[0]
         for row in rows
     ]
 
@@ -191,10 +187,6 @@ def get_industry_stocks(industry):
 
     industry = industry.strip()
 
-    connection = sqlite3.connect(
-        DATABASE_PATH
-    )
-
     query = """
         SELECT DISTINCT
             c.symbol
@@ -208,19 +200,13 @@ def get_industry_stocks(industry):
         ORDER BY c.symbol
     """
 
-    try:
-
-        rows = connection.execute(
-            query,
-            (industry,)
-        ).fetchall()
-
-    finally:
-
-        connection.close()
+    with get_db_connection(DATABASE_PATH) as connection:
+        cur = connection.cursor()
+        cur.execute(query, (industry,))
+        rows = cur.fetchall()
 
     return [
-        row[0]
+        row["symbol"] if "symbol" in row else row[0]
         for row in rows
     ]
 
@@ -239,47 +225,50 @@ def get_all_classifications():
         One row per company.
     """
 
-    connection = sqlite3.connect(
-        DATABASE_PATH
-    )
+    with get_db_connection(DATABASE_PATH) as connection:
+        cur = connection.cursor()
+        if connection.engine == DatabaseEngine.POSTGRESQL:
+            cur.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'companies'"
+            )
+            cols = {r["column_name"] for r in cur.fetchall()}
+            where_clause = "WHERE (c.is_active = TRUE OR c.is_active IS NULL)" if "is_active" in cols else ""
+        else:
+            cur.execute("PRAGMA table_info(companies)")
+            cols = {r[1] for r in cur.fetchall()}
+            where_clause = "WHERE (c.is_active = 1 OR c.is_active IS NULL)" if "is_active" in cols else ""
 
-    query = """
-        SELECT
-            c.symbol,
-            c.company_name,
-            s.name AS sector,
-            i.name AS industry
-        FROM companies c
+        query = f"""
+            SELECT
+                c.symbol,
+                c.company_name,
+                s.name AS sector,
+                i.name AS industry
+            FROM companies c
 
-        LEFT JOIN sectors s
-            ON c.sector_id = s.id
+            LEFT JOIN sectors s
+                ON c.sector_id = s.id
 
-        LEFT JOIN industries i
-            ON c.industry_id = i.id
+            LEFT JOIN industries i
+                ON c.industry_id = i.id
 
-        ORDER BY c.symbol
-    """
+            {where_clause}
 
-    try:
+            ORDER BY c.symbol
+        """
+        cur.execute(query)
+        rows = cur.fetchall()
 
-        data = pd.read_sql_query(
-            query,
-            connection
-        )
+    if not rows:
+        return pd.DataFrame(columns=CLASSIFICATION_COLUMNS)
 
-    finally:
-
-        connection.close()
-
+    data = pd.DataFrame([dict(r) for r in rows])
     for column in CLASSIFICATION_COLUMNS:
-
         if column not in data.columns:
-
             data[column] = None
 
-    return data[
-        CLASSIFICATION_COLUMNS
-    ]
+    return data[CLASSIFICATION_COLUMNS]
 
 
 # ============================================================
@@ -291,10 +280,6 @@ def get_sectors():
     Return all available sectors.
     """
 
-    connection = sqlite3.connect(
-        DATABASE_PATH
-    )
-
     query = """
         SELECT
             name
@@ -302,18 +287,13 @@ def get_sectors():
         ORDER BY name
     """
 
-    try:
-
-        rows = connection.execute(
-            query
-        ).fetchall()
-
-    finally:
-
-        connection.close()
+    with get_db_connection(DATABASE_PATH) as connection:
+        cur = connection.cursor()
+        cur.execute(query)
+        rows = cur.fetchall()
 
     return [
-        row[0]
+        row["name"] if "name" in row else row[0]
         for row in rows
     ]
 
@@ -334,10 +314,6 @@ def get_industries():
             sector
     """
 
-    connection = sqlite3.connect(
-        DATABASE_PATH
-    )
-
     query = """
         SELECT
             i.name AS industry,
@@ -352,18 +328,15 @@ def get_industries():
             s.name
     """
 
-    try:
+    with get_db_connection(DATABASE_PATH) as connection:
+        cur = connection.cursor()
+        cur.execute(query)
+        rows = cur.fetchall()
 
-        data = pd.read_sql_query(
-            query,
-            connection
-        )
+    if not rows:
+        return pd.DataFrame(columns=["industry", "sector"])
 
-    finally:
-
-        connection.close()
-
-    return data
+    return pd.DataFrame([dict(r) for r in rows])
 
 
 # ============================================================

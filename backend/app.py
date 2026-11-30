@@ -8,23 +8,44 @@ readiness/liveness probes, and decomposed data health monitoring.
 """
 
 import json
+import logging
 import math
 import os
-import sqlite3
+
+logger = logging.getLogger(__name__)
 from datetime import datetime, date
 from typing import Any, Dict, List, Optional
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query, Response, status
+from fastapi import FastAPI, HTTPException, Query, Response, status, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
-from backend.config import DATABASE_PATH, CORS_ORIGINS
+from backend.config import DATABASE_PATH, CORS_ORIGINS, ENVIRONMENT, validate_database_environment, ConfigurationError
+from backend.database.connection import open_db_connection, DatabaseEngine
 from backend.data_pipeline.historical_data_service import get_historical_data
 from backend.data_pipeline.classification_service import get_all_classifications, get_company_classification
 from backend.data_pipeline.stock_snapshot_service import get_stock_snapshot
 from backend.data_pipeline.data_service import get_latest_price
+from backend.data_pipeline.stock_universe_service import (
+    get_all_universe_stocks,
+    get_universe_count,
+    get_universe_stock,
+)
+from backend.data_pipeline.stock_onboarding_service import (
+    add_stock,
+    activate_stock,
+    deactivate_stock,
+    update_stock_status,
+    get_audit_history,
+)
+from backend.data_pipeline.universe_coverage_service import (
+    get_stock_coverage,
+    get_universe_coverage_summary,
+)
+from backend.data_pipeline.market_data_onboarding import onboard_stock_market_data
 from backend.engines.universe_orchestrator import rank_universe
 from backend.engines.sector_industry_engine import run_sector_industry_engine
 from backend.logic.stock_intelligence import get_stock_intelligence
@@ -32,10 +53,59 @@ from backend.logic.signal_integration import run_signal_pipeline, calculate_oppo
 from backend.logic.backtest_metrics import calculate_backtest_metrics
 from backend.logic.backtest_specification import TradeState
 
+# Lifespan context manager to enforce startup validation
+from contextlib import asynccontextmanager
+import asyncio
+import anyio
+
+
+def _warm_all_analytical_caches(evaluation_date: Optional[str] = None):
+    """
+    Synchronous worker routine executed in a threadpool to warm
+    sector reports and universe ranking caches without blocking the event loop.
+    Protected by cross-worker filesystem lock so only one worker performs warming.
+    """
+    try:
+        from backend.engines.cache_service import acquire_warming_lock, release_warming_lock
+        if not acquire_warming_lock("analytical_cache_warmer", lock_ttl_seconds=120.0):
+            # Another worker process is already warming caches; skip duplicate execution
+            return
+
+        try:
+            # 1. Warm Sector Intelligence Report
+            run_sector_industry_engine(evaluation_date=evaluation_date, ranking_period="63D")
+            # 2. Warm Universe Ranking & Opportunity Scores
+            rank_universe(evaluation_date=evaluation_date)
+        finally:
+            release_warming_lock("analytical_cache_warmer")
+    except Exception as e:
+        logger.warning(f"Background analytical cache warming notice: {e}")
+
+
+async def _warm_caches_background():
+    """Non-blocking background warmer task running concurrently with FastAPI."""
+    try:
+        # Give Uvicorn 1.5 seconds to bind to $PORT and handle immediate /healthz probes
+        await asyncio.sleep(1.5)
+        eval_date = _get_latest_market_date()
+        await anyio.to_thread.run_sync(_warm_all_analytical_caches, eval_date)
+    except Exception as e:
+        logger.warning(f"Background warming task warning: {e}")
+
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    # Startup validation: Fail closed immediately if configuration violates environment invariants
+    validate_database_environment()
+    # Non-blocking background warmer
+    asyncio.create_task(_warm_caches_background())
+    yield
+
 app = FastAPI(
     title="Swing Trading Intelligence Platform API",
     version="1.0.0",
     description="Deterministic swing trading intelligence, sector strength, and risk management endpoints.",
+    lifespan=lifespan,
 )
 
 # CORS middleware
@@ -49,15 +119,36 @@ app.add_middleware(
 
 
 def _get_db():
-    conn = sqlite3.connect(DATABASE_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return open_db_connection(DATABASE_PATH)
+
+
+def _table_exists(conn, table_name: str) -> bool:
+    """Check if table exists in SQLite or PostgreSQL."""
+    cursor = conn.cursor()
+    if hasattr(conn, "engine") and conn.engine == DatabaseEngine.POSTGRESQL:
+        cursor.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?",
+            (table_name,)
+        )
+    else:
+        cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
+            (table_name,)
+        )
+    row = cursor.fetchone()
+    return bool(row)
 
 
 def _clean_floats(obj: Any) -> Any:
-    """Recursively clean NaNs and infinities for strict JSON compliance."""
+    """Recursively clean NaNs, infinities, and pandas/numpy types for strict JSON compliance."""
     if obj is None:
         return None
+    try:
+        import pandas as pd
+        if pd.isna(obj):
+            return None
+    except Exception:
+        pass
     if isinstance(obj, float):
         if math.isnan(obj) or math.isinf(obj):
             return None
@@ -77,7 +168,7 @@ def _get_latest_market_date() -> Optional[str]:
             cursor.execute("SELECT MAX(date) FROM daily_prices WHERE date IS NOT NULL")
             row = cursor.fetchone()
             if row and row[0]:
-                return row[0][:10]
+                return str(row[0])[:10]
     except Exception:
         pass
     return None
@@ -86,6 +177,17 @@ def _get_latest_market_date() -> Optional[str]:
 # -----------------------------------------------------------------------------
 # Liveness & Readiness Probes
 # -----------------------------------------------------------------------------
+
+@app.get("/healthz", tags=["Health"])
+def health_root():
+    """Composite health check probe: verifies process liveness and DB readiness."""
+    ready_data = readiness()
+    return {
+        "status": "healthy",
+        "timestamp": datetime.utcnow().isoformat(),
+        "readiness": ready_data
+    }
+
 
 @app.get("/healthz/live", tags=["Health"])
 def liveness():
@@ -96,17 +198,25 @@ def liveness():
 @app.get("/healthz/ready", tags=["Health"])
 def readiness():
     """Readiness probe: validates DB access and schema readiness."""
-    if not os.path.exists(DATABASE_PATH):
+    target_str = os.getenv("DATABASE_URL", str(DATABASE_PATH)).strip()
+    if not target_str.startswith(("postgresql://", "postgres://")) and not os.path.exists(DATABASE_PATH):
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Database file does not exist")
+    conn = None
     try:
-        with _get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT count(*) FROM companies")
-            companies_count = cursor.fetchone()[0]
-            if companies_count == 0:
-                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Database unseeded")
+        conn = _get_db()
+        cursor = conn.cursor()
+        cursor.execute("SELECT count(*) FROM companies")
+        companies_count = cursor.fetchone()[0]
+        if companies_count == 0:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Database unseeded")
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"Database check failed: {e}")
+        logger.error(f"Readiness database check failed: {e}")
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Database check failed")
+    finally:
+        if conn is not None:
+            conn.close()
     return {"status": "ready", "companies_count": companies_count}
 
 
@@ -232,13 +342,14 @@ def get_opportunities(evaluation_date: Optional[str] = Query(None, pattern=r"^\d
             except Exception:
                 setup = {}
 
-        price_val = None
-        try:
-            lp = get_latest_price(symbol, evaluation_date=eval_date)
-            if lp and "close" in lp:
-                price_val = lp["close"]
-        except Exception:
-            pass
+        price_val = item.get("current_price") or (setup.get("current_price") if isinstance(setup, dict) else None)
+        if price_val is None:
+            try:
+                lp = get_latest_price(symbol, evaluation_date=eval_date)
+                if lp and "close" in lp:
+                    price_val = lp["close"]
+            except Exception:
+                pass
 
         # Extract sub-scores from structured_explanation
         structured_exp = item.get("structured_explanation") or {}
@@ -286,12 +397,18 @@ def get_stocks(
     limit: int = Query(50, ge=1, le=200),
     search: Optional[str] = Query(None),
     sector: Optional[str] = Query(None),
+    authoritative_only: bool = Query(True, description="Filter to authoritative 100-stock universe only"),
 ):
     """Returns universe of stocks with classification, latest prices, and precomputed technical indicators."""
     from backend.engines.cache_service import get_cached_universe_scores
 
     class_df = get_all_classifications()
     classifications = class_df.to_dict(orient="records") if class_df is not None and not class_df.empty else []
+
+    if authoritative_only:
+        from backend.data_pipeline.stock_universe import STOCK_UNIVERSE
+        auth_symbols = {s["symbol"] for s in STOCK_UNIVERSE}
+        classifications = [c for c in classifications if c.get("symbol") in auth_symbols]
     
     # Filter
     if search:
@@ -374,15 +491,9 @@ def get_stocks(
         price_map = {}
         tech_map = {}
 
-    # Retrieve cached universe scores if available
+    # Retrieve cached universe scores if available without blocking on expensive calculation
     eval_date = _get_latest_market_date()
-    universe_scores = get_cached_universe_scores(evaluation_date=eval_date) or get_cached_universe_scores(evaluation_date=None)
-    if universe_scores is None:
-        try:
-            rank_universe(evaluation_date=eval_date)
-            universe_scores = get_cached_universe_scores(evaluation_date=eval_date) or {}
-        except Exception:
-            universe_scores = {}
+    universe_scores = get_cached_universe_scores(evaluation_date=eval_date) or {}
 
     # Attach current price, price change, opportunity score, recommendation, and precomputed technicals
     stocks = []
@@ -391,28 +502,20 @@ def get_stocks(
         p_info = price_map.get(sym) or {}
         t_info = tech_map.get(sym) or {}
         
-        # Calculate opportunity score and decision recommendation
+        # Attach cached opportunity score and recommendation if present; do not block or invent values
         opp_score = None
         recommendation = None
         if sym in universe_scores:
             u_info = universe_scores[sym]
             opp_score = u_info.get("opportunity_score")
             recommendation = u_info.get("recommendation")
-        else:
-            try:
-                decision = calculate_opportunity_score(sym)
-                if isinstance(decision, dict) and decision.get("status") in ("VALID", "PARTIAL"):
-                    opp_score = decision.get("opportunity_score")
-                    recommendation = decision.get("recommendation")
-            except Exception:
-                pass
 
         stocks.append({
             "symbol": sym,
-            "company_name": item.get("company_name"),
-            "sector": item.get("sector"),
-            "industry": item.get("industry"),
-            "exchange": item.get("exchange", "NSE"),
+            "company_name": _clean_floats(item.get("company_name")),
+            "sector": _clean_floats(item.get("sector")),
+            "industry": _clean_floats(item.get("industry")),
+            "exchange": _clean_floats(item.get("exchange", "NSE")),
             "current_price": _clean_floats(p_info.get("close")),
             "date": p_info.get("date"),
             "change_percent": _clean_floats(p_info.get("change_percent")),
@@ -575,8 +678,7 @@ def get_latest_backtest():
     """
     with _get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='backtest_results'")
-        if not cursor.fetchone():
+        if not _table_exists(conn, "backtest_results"):
             return {
                 "status": "UNAVAILABLE",
                 "reason": "No genuine simulated trade execution records are available.",
@@ -650,8 +752,7 @@ def get_latest_backtest():
 
         # Check for persisted portfolio equity curve and initial capital
         curve_data = []
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='backtest_equity_curve'")
-        if cursor.fetchone():
+        if _table_exists(conn, "backtest_equity_curve"):
             cursor.execute("""
                 SELECT date, cash, positions_value, total_equity, drawdown_pct
                 FROM backtest_equity_curve
@@ -668,8 +769,7 @@ def get_latest_backtest():
                 })
 
         init_cap = None
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='backtest_runs'")
-        if cursor.fetchone():
+        if _table_exists(conn, "backtest_runs"):
             cursor.execute("SELECT initial_capital FROM backtest_runs WHERE run_id = ?", (latest_run_id,))
             run_cap_row = cursor.fetchone()
             if run_cap_row:
@@ -818,6 +918,8 @@ def get_data_health():
     total_indicators = 0
     total_financials = 0
     companies_with_financials = 0
+    verified_financials = 0
+    operational_financials = 0
 
     try:
         with _get_db() as conn:
@@ -828,10 +930,15 @@ def get_data_health():
             total_prices = cursor.fetchone()[0]
             cursor.execute("SELECT COUNT(*) FROM technical_indicators")
             total_indicators = cursor.fetchone()[0]
-            cursor.execute("SELECT COUNT(*), COUNT(DISTINCT company_id) FROM quarterly_results")
+            cursor.execute("SELECT COUNT(*), COUNT(DISTINCT company_id) FROM quarterly_financial_vintages")
             fin_row = cursor.fetchone()
             total_financials = fin_row[0] if fin_row else 0
             companies_with_financials = fin_row[1] if fin_row else 0
+
+            cursor.execute("SELECT COUNT(*) FROM quarterly_financial_vintages WHERE research_eligibility = 'VERIFIED_ELIGIBLE'")
+            verif_row = cursor.fetchone()
+            verified_financials = verif_row[0] if verif_row else 0
+            operational_financials = total_financials - verified_financials
     except Exception:
         pass
 
@@ -855,10 +962,176 @@ def get_data_health():
         "total_price_records": total_prices,
         "total_indicator_records": total_indicators,
         "total_financial_records": total_financials,
+        "verified_financial_records": verified_financials,
+        "operational_financial_records": operational_financials,
         "last_health_check": datetime.utcnow().isoformat(),
         "last_updated": f"{latest_trade_date}T15:30:00+05:30" if latest_trade_date else None,
         "warnings": [] if is_healthy else ["Market or indicator data synchronization warning"]
     }
+
+
+
+# -----------------------------------------------------------------------------
+# Dynamic Stock Universe Endpoints (Phase 4)
+# -----------------------------------------------------------------------------
+
+def verify_admin_access(x_api_key: Optional[str] = Header(None, alias="X-API-Key")):
+    """
+    Security Guard: Protects administrative write and ingestion operations.
+    Fails closed (HTTP 403) if ADMIN_API_KEY environment variable is not configured.
+    Rejects unauthorized requests (HTTP 401) if X-API-Key header does not match.
+    """
+    admin_key = os.getenv("ADMIN_API_KEY")
+    if not admin_key:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrative operations are disabled because ADMIN_API_KEY is not configured.",
+        )
+    if not x_api_key or x_api_key != admin_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing administrative API key.",
+        )
+
+
+class StockOnboardingRequest(BaseModel):
+    symbol: str = Field(..., description="NSE ticker symbol without exchange suffix")
+    company_name: str = Field(..., description="Registered company name")
+    sector: str = Field(..., description="Economic sector classification")
+    industry: Optional[str] = Field(None, description="Industry classification")
+    exchange: str = Field("NSE", description="Exchange code")
+    listing_date: Optional[str] = Field(None, description="Listing date (YYYY-MM-DD)")
+    source: str = Field("MANUAL_ONBOARDING", description="Source of onboarding")
+    status: str = Field("COLD_START", description="Initial lifecycle state")
+    initiated_by: str = Field("API_OPERATOR", description="Operator identity")
+    notes: Optional[str] = Field(None, description="Onboarding notes")
+
+
+class StockStatusUpdateRequest(BaseModel):
+    status: str = Field(..., description="New lifecycle state (COLD_START, ACTIVE, INACTIVE, PENDING_REVIEW, DELISTED)")
+    initiated_by: str = Field("API_OPERATOR", description="Operator identity")
+    notes: Optional[str] = Field(None, description="Change rationale")
+
+
+@app.get("/api/universe/stocks")
+def get_universe_stocks_endpoint(
+    status: Optional[str] = Query(None, description="Filter by lifecycle status"),
+    is_active: Optional[bool] = Query(None, description="Filter by active status"),
+    sector: Optional[str] = Query(None, description="Filter by sector name"),
+    limit: int = Query(50, ge=1, le=500, description="Items per page"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
+):
+    """
+    Returns paginated universe stocks with lifecycle status and metadata.
+    """
+    stocks = get_all_universe_stocks(
+        status=status,
+        is_active=is_active,
+        sector=sector,
+        limit=limit,
+        offset=offset,
+    )
+    counts = get_universe_count()
+    return {
+        "total": counts["total"],
+        "counts": counts,
+        "limit": limit,
+        "offset": offset,
+        "stocks": stocks,
+    }
+
+
+@app.get("/api/universe/coverage")
+def get_universe_coverage_endpoint(
+    symbol: Optional[str] = Query(None, description="Ticker symbol for individual coverage"),
+):
+    """
+    Returns decoupled market data and financial fundamental coverage.
+    If symbol is supplied, returns single-stock coverage.
+    Otherwise, returns aggregate universe coverage breakdown.
+    """
+    if symbol:
+        coverage = get_stock_coverage(symbol)
+        if not coverage:
+            raise HTTPException(status_code=404, detail=f"Stock '{symbol}' not found in universe.")
+        return coverage
+    return get_universe_coverage_summary()
+
+
+@app.post("/api/universe/stocks", status_code=status.HTTP_201_CREATED, dependencies=[Depends(verify_admin_access)])
+def onboard_stock_endpoint(req: StockOnboardingRequest):
+    """
+    Onboards a new stock into the dynamic universe.
+    Initial state defaults to COLD_START.
+    """
+    try:
+        record = add_stock(
+            symbol=req.symbol,
+            company_name=req.company_name,
+            sector=req.sector,
+            industry=req.industry,
+            exchange=req.exchange,
+            listing_date=req.listing_date,
+            source=req.source,
+            status=req.status,
+            initiated_by=req.initiated_by,
+            notes=req.notes,
+        )
+        return {"message": "Stock onboarded successfully.", "stock": record}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error onboarding stock: {e}")
+        raise HTTPException(status_code=500, detail="Internal error onboarding stock.")
+
+
+@app.patch("/api/universe/stocks/{symbol}/status", dependencies=[Depends(verify_admin_access)])
+def update_stock_status_endpoint(symbol: str, req: StockStatusUpdateRequest):
+    """
+    Updates the lifecycle status of a universe stock (ACTIVE, INACTIVE, COLD_START, etc.).
+    Preserves all historical price and financial data.
+    """
+    try:
+        updated = update_stock_status(
+            symbol=symbol,
+            new_status=req.status,
+            initiated_by=req.initiated_by,
+            notes=req.notes,
+        )
+        return {"message": f"Stock {symbol} status updated to {req.status}.", "stock": updated}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error updating stock status: {e}")
+        raise HTTPException(status_code=500, detail="Internal error updating stock status.")
+
+
+@app.get("/api/universe/audit", dependencies=[Depends(verify_admin_access)])
+def get_universe_audit_endpoint(
+    symbol: Optional[str] = Query(None, description="Filter audit trail by symbol"),
+    limit: int = Query(50, ge=1, le=200, description="Max audit entries to return"),
+):
+    """
+    Returns audit trail of universe mutations (additions, activations, deactivations).
+    """
+    history = get_audit_history(symbol=symbol, limit=limit)
+    return {"symbol": symbol, "limit": limit, "audit_events": history}
+
+
+@app.post("/api/universe/stocks/{symbol}/onboard-market-data", dependencies=[Depends(verify_admin_access)])
+def trigger_market_data_onboarding_endpoint(symbol: str):
+    """
+    Triggers market data download, validation, and technical indicator calculation.
+    Transitions stock to ACTIVE if >=200 bars ingested.
+    """
+    try:
+        result = onboard_stock_market_data(symbol=symbol, auto_activate=True)
+        return result
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error onboarding market data: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to onboard market data: {str(e)}")
 
 
 # -----------------------------------------------------------------------------
