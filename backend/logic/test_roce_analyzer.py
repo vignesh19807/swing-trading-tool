@@ -22,11 +22,17 @@ from backend.logic.roce_analyzer import analyze_roce
 class TestROCEAnalyzer(unittest.TestCase):
 
     # ============================================================
-    # REAL DATA TESTS (5 VERIFIED STOCKS)
+    # VERIFIED SYMBOLS
     # ============================================================
 
-    def test_verified_stocks_execution(self):
-        """Test that analyze_roce runs successfully on all 5 verified stocks."""
+    @patch("backend.logic.roce_analyzer.get_financial_data")
+    def test_verified_stocks_execution(self, mock_get_financial_data):
+        """Test that analyze_roce processes each verified symbol."""
+        mock_get_financial_data.return_value = pd.DataFrame({
+            "quarter": ["2024-03-31", "2024-06-30", "2024-09-30"],
+            "roce": [10.0, 11.0, 12.0],
+        })
+
         test_stocks = [
             "INFY",
             "TCS",
@@ -69,12 +75,20 @@ class TestROCEAnalyzer(unittest.TestCase):
 
             self.assertIn(res["roce_trend"], allowed_trends)
             self.assertIn(res["roce_consistency"], allowed_consistencies)
+            mock_get_financial_data.assert_any_call(symbol, evaluation_date=None)
 
-    def test_symbol_normalization(self):
+    @patch("backend.logic.roce_analyzer.get_financial_data")
+    def test_symbol_normalization(self, mock_get_financial_data):
         """Test symbol normalization (uppercase & whitespace trimming)."""
+        mock_get_financial_data.return_value = pd.DataFrame({
+            "quarter": ["2024-03-31", "2024-06-30"],
+            "roce": [10.0, None],
+        })
+
         res = analyze_roce("  infy  ")
         self.assertEqual(res["symbol"], "INFY")
         self.assertIn(res["status"], {"VALID", "PARTIAL"})
+        mock_get_financial_data.assert_called_once_with("INFY", evaluation_date=None)
 
     # ============================================================
     # SYNTHETIC EDGE CASE TESTS 1 - 16

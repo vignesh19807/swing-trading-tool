@@ -42,8 +42,9 @@ class TestVolatilityAnalyzer(unittest.TestCase):
     # ============================================================
     # 21. VERIFIED STOCKS EXECUTION
     # ============================================================
-    def test_21_verified_stocks_execution(self):
-        """21. Test that analyze_volatility runs successfully on all 5 verified stocks."""
+    @patch("backend.logic.volatility_analyzer.get_stock_data")
+    def test_21_verified_stocks_execution(self, mock_get_stock_data):
+        """21. Test verified symbols against representative historical price data."""
         test_stocks = [
             "INFY",
             "TCS",
@@ -51,6 +52,16 @@ class TestVolatilityAnalyzer(unittest.TestCase):
             "RELIANCE",
             "HDFCBANK",
         ]
+        dates = pd.date_range(end="2026-01-30", periods=500, freq="B")
+        closes = np.linspace(100.0, 200.0, len(dates))
+        mock_get_stock_data.return_value = pd.DataFrame({
+            "date": dates,
+            "open": closes,
+            "high": closes * 1.01,
+            "low": closes * 0.99,
+            "close": closes,
+            "volume": np.full(len(dates), 100_000),
+        })
 
         allowed_statuses = {"VALID", "PARTIAL", "INSUFFICIENT"}
         allowed_trends = {"Expanding", "Contracting", "Stable", "Insufficient Data"}
@@ -67,7 +78,7 @@ class TestVolatilityAnalyzer(unittest.TestCase):
             self.assertIsInstance(res["valid_price_observations"], int)
             self.assertIsInstance(res["missing_price_observations"], int)
 
-            # All 5 stocks in DB have at least 500 daily records and must be VALID
+            # The mocked history satisfies the analyzer's minimum data requirements.
             self.assertEqual(res["status"], "VALID")
             self.assertGreaterEqual(res["records"], 450)
             self.assertGreaterEqual(res["valid_price_observations"], 61)
@@ -81,15 +92,28 @@ class TestVolatilityAnalyzer(unittest.TestCase):
             self.assertLessEqual(res["max_drawdown_60d"], 0.0)
             self.assertIsInstance(res["atr_14"], float)
             self.assertIsInstance(res["atr_percent"], float)
+            mock_get_stock_data.assert_any_call(symbol, end_date=None)
 
     # ============================================================
     # 17. SYMBOL NORMALIZATION
     # ============================================================
-    def test_17_symbol_normalization(self):
+    @patch("backend.logic.volatility_analyzer.get_stock_data")
+    def test_17_symbol_normalization(self, mock_get_stock_data):
         """17. Test symbol normalization (uppercase & whitespace trimming)."""
+        dates = pd.date_range(end="2026-01-30", periods=61, freq="B")
+        closes = np.linspace(100.0, 120.0, len(dates))
+        mock_get_stock_data.return_value = pd.DataFrame({
+            "date": dates,
+            "open": closes,
+            "high": closes * 1.01,
+            "low": closes * 0.99,
+            "close": closes,
+        })
+
         res = analyze_volatility("  infy  ")
         self.assertEqual(res["symbol"], "INFY")
         self.assertEqual(res["status"], "VALID")
+        mock_get_stock_data.assert_called_once_with("INFY", end_date=None)
 
     # ============================================================
     # 18. UNKNOWN SYMBOL

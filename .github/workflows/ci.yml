@@ -61,7 +61,33 @@ jobs:
           PYTHONUTF8: '1'
           TEST_POSTGRESQL_URL: postgresql://test_user:test_password@localhost:5432/swing_trading_test
         run: |
-          python -m pytest -m "not requires_preseeded_db" backend/tests/ -v --tb=short
+          python -m pytest -m "not requires_preseeded_db" \
+            backend/tests/ \
+            backend/data_pipeline/test_backtest_result_service.py \
+            backend/engines/test_annual_financial_engine_integration.py \
+            backend/engines/test_ranking_engine.py \
+            backend/engines/test_technical_engine.py \
+            backend/engines/test_universe_orchestrator.py \
+            backend/engines/tests/test_technical_engine.py \
+            backend/logic/explanation/tests/test_financial_explanation.py \
+            backend/logic/explanation/tests/test_opportunity_explanation.py \
+            backend/logic/explanation/tests/test_sector_explanation.py \
+            backend/logic/explanation/tests/test_technical_explanation.py \
+            backend/logic/test_annual_financial_analyzer.py \
+            backend/logic/test_backtesting_engine.py \
+            backend/logic/test_debt_equity_analyzer.py \
+            backend/logic/test_end_to_end_integration.py \
+            backend/logic/test_growth_analyzer.py \
+            backend/logic/test_profit_margin_analyzer.py \
+            backend/logic/test_red_flag_analyzer.py \
+            backend/logic/test_roce_analyzer.py \
+            backend/logic/test_sector_engine.py \
+            backend/logic/test_signal_engine.py \
+            backend/logic/test_signal_integration.py \
+            backend/logic/test_stock_context_analyzer.py \
+            backend/logic/test_trade_quality_engine.py \
+            backend/logic/test_volatility_analyzer.py \
+            -v --tb=short
 
       - name: Generate test summary
         if: always()
