@@ -53,6 +53,44 @@ const ScoreBar = ({ label, score, weight = null }) => {
   );
 };
 
+/**
+ * Normalizes the settled result from getStockHistory() into PriceChart state.
+ * Supports both the live API object `{ symbol, count, candles }` and bare arrays,
+ * while guaranteeing `loading: false` for every settled outcome.
+ */
+export function resolveHistoryState(resHistory) {
+  if (!resHistory || resHistory.status === 'rejected') {
+    return {
+      data: [],
+      loading: false,
+      error: resHistory?.reason?.message || 'Failed to load historical price data.',
+    };
+  }
+
+  const payload = resHistory.value;
+  if (Array.isArray(payload)) {
+    return {
+      data: payload,
+      loading: false,
+      error: null,
+    };
+  }
+
+  if (payload && typeof payload === 'object' && Array.isArray(payload.candles)) {
+    return {
+      data: payload.candles,
+      loading: false,
+      error: null,
+    };
+  }
+
+  return {
+    data: [],
+    loading: false,
+    error: 'Received malformed historical price data.',
+  };
+}
+
 const StockDetail = () => {
   const { symbol } = useParams();
   const navigate = useNavigate();
@@ -115,15 +153,7 @@ const StockDetail = () => {
         setState({ data: null, loading: false, error: `No intelligence data available for ${safeSymbol}.` });
       }
 
-      if (resHistory.status === 'fulfilled' && Array.isArray(resHistory.value)) {
-        setHistoryState({ data: resHistory.value, loading: false, error: null });
-      } else if (resHistory.status === 'rejected') {
-        setHistoryState({
-          data: [],
-          loading: false,
-          error: resHistory.reason?.message || 'Failed to load historical price data.',
-        });
-      }
+      setHistoryState(resolveHistoryState(resHistory));
     } finally {
       setIsRefreshing(false);
     }
@@ -152,15 +182,7 @@ const StockDetail = () => {
         setState({ data: null, loading: false, error: `No intelligence data available for ${safeSymbol}.` });
       }
 
-      if (resHistory.status === 'fulfilled' && Array.isArray(resHistory.value)) {
-        setHistoryState({ data: resHistory.value, loading: false, error: null });
-      } else if (resHistory.status === 'rejected') {
-        setHistoryState({
-          data: [],
-          loading: false,
-          error: resHistory.reason?.message || 'Failed to load historical price data.',
-        });
-      }
+      setHistoryState(resolveHistoryState(resHistory));
     });
 
     return () => {

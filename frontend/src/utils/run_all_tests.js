@@ -10,6 +10,7 @@ import './performanceHelpers.test.js';
 import './sectorHelpers.test.js';
 import './dashboardRegressions.test.js';
 import '../services/api.test.js';
+import '../pages/StockDetail.history.test.js';
 
 console.log('\n========================================');
 console.log('✅ ALL FRONTEND UNIT TESTS COMPLETED SUCCESSFULLY');
